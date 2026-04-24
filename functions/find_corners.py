@@ -21,273 +21,107 @@ def find_corners_image(image_path: str, block_size: int = 2, ksize: int = 3, k: 
     return np.column_stack((xs, ys))
 
 
-
-
-
-def find_prominent_corners_image(image_path: str, max_corners: int = 4, quality_level: float = 0.02, min_distance: float = 20.0, k: float = 0.04,) -> np.ndarray:
+def _refine_corners_by_line_fit(contour: np.ndarray, corners: np.ndarray) -> np.ndarray:
     """
-    Detect the strongest Harris corners in an image.
-
-    Returns up to ``max_corners`` corner coordinates as an (N, 2) array of (x, y).
+    Fit a line through contour points along each polygon edge,
+    then intersect adjacent fitted lines to find exact corner positions.
     """
-    gray = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
-    if gray is None:
-        raise FileNotFoundError(f"Could not read image: {image_path}")
+    pts = contour.reshape(-1, 2).astype(np.float32)
+    n = len(corners)
+    fitted_lines = []
 
-    corners = cv2.goodFeaturesToTrack(
-        gray,
-        maxCorners=max_corners,
-        qualityLevel=quality_level,
-        minDistance=min_distance,
-        useHarrisDetector=True,
-        k=k,
-    )
-
-    if corners is None:
-        return np.empty((0, 2), dtype=np.int32)
-
-    return np.round(corners.reshape(-1, 2)).astype(np.int32)
-
-
-def preview_blur_and_filter_image(
-    image_path: str,
-    filter_type: str = "gaussian",
-    kernel_size: int = 5,
-    sigma: float = 1.0,
-    bilateral_d: int = 9,
-    bilateral_sigma_color: float = 75.0,
-    bilateral_sigma_space: float = 75.0,
-    use_clahe: bool = False,
-) -> np.ndarray:
-    """
-    Apply preprocessing and display original vs filtered image for debugging.
-
-    filter_type options: "none", "gaussian", "median", "bilateral"
-
-    Returns:
-        The filtered grayscale image.
-    """
-    image = cv2.imread(image_path)
-    if image is None:
-        raise FileNotFoundError(f"Could not read image: {image_path}")
-
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-
-    if kernel_size < 1:
-        kernel_size = 1
-    if kernel_size % 2 == 0:
-        kernel_size += 1
-
-    filter_key = filter_type.strip().lower()
-    if filter_key == "none":
-        filtered = gray.copy()
-    elif filter_key == "gaussian":
-        filtered = cv2.GaussianBlur(gray, (kernel_size, kernel_size), sigmaX=sigma)
-    elif filter_key == "median":
-        filtered = cv2.medianBlur(gray, kernel_size)
-    elif filter_key == "bilateral":
-        filtered = cv2.bilateralFilter(
-            gray,
-            d=bilateral_d,
-            sigmaColor=bilateral_sigma_color,
-            sigmaSpace=bilateral_sigma_space,
-        )
-    else:
-        raise ValueError(
-            "Invalid filter_type. Use one of: 'none', 'gaussian', 'median', 'bilateral'."
-        )
-
-    if use_clahe:
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        filtered = clahe.apply(filtered)
-
-    import matplotlib.pyplot as plt
-
-    original_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-
-    fig, axes = plt.subplots(1, 2, figsize=(12, 5))
-    axes[0].imshow(original_rgb)
-    axes[0].set_title("Original")
-    axes[0].axis("off")
-
-    axes[1].imshow(filtered, cmap="gray")
-    axes[1].set_title(f"Filtered ({filter_key})")
-    axes[1].axis("off")
-
-    plt.tight_layout()
-    plt.show()
-
-    return filtered
-
-
-
-
-
-def order_corners(corners: np.ndarray) -> np.ndarray:
-    """
-    Orders corners as:
-    top-left, top-right, bottom-right, bottom-left
-    """
-    corners = np.asarray(corners, dtype=np.float32)
-
-    s = corners.sum(axis=1)
-    diff = np.diff(corners, axis=1).reshape(-1)
-
-    ordered = np.zeros((4, 2), dtype=np.float32)
-    ordered[0] = corners[np.argmin(s)]       # top-left
-    ordered[2] = corners[np.argmax(s)]       # bottom-right
-    ordered[1] = corners[np.argmin(diff)]    # top-right
-    ordered[3] = corners[np.argmax(diff)]    # bottom-left
-
-    return ordered.astype(np.int32)
-
-
-
-
-
-def _corners_from_hough(edges: np.ndarray) -> np.ndarray:
-    lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=50,
-                            minLineLength=40, maxLineGap=20)
-    if lines is None:
-        return np.empty((0, 2), dtype=np.int32)
-
-    segs = lines[:, 0, :].astype(np.float32)
-    dx = segs[:, 2] - segs[:, 0]
-    dy = segs[:, 3] - segs[:, 1]
-
-    keep = np.hypot(dx, dy) >= 30
-    segs, dx, dy = segs[keep], dx[keep], dy[keep]
-    if len(segs) < 4:
-        return np.empty((0, 2), dtype=np.int32)
-
-    angles = (np.arctan2(dy, dx) % np.pi).astype(np.float32)
-
-    # Cluster into 2 dominant orientations using the doubled-angle trick so that
-    # undirected lines differing by 180° map to the same point on the unit circle
-    features = np.column_stack([np.cos(2 * angles), np.sin(2 * angles)]).astype(np.float32)
-    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 0.01)
-    _, labels, _ = cv2.kmeans(features, 2, None, criteria, 10, cv2.KMEANS_RANDOM_CENTERS)
-    labels = labels.flatten()
-
-    rep_lines = []
-    for gid in range(2):
-        mask = labels == gid
-        group_segs = segs[mask]
-        group_angles = angles[mask]
-        if len(group_segs) < 2:
-            return np.empty((0, 2), dtype=np.int32)
-
-        # Circular mean so angles straddling 0/π are averaged correctly
-        mean_angle = np.arctan2(
-            np.mean(np.sin(2 * group_angles)),
-            np.mean(np.cos(2 * group_angles)),
-        ) / 2
-        if mean_angle < 0:
-            mean_angle += np.pi
-
-        # Project midpoints onto the perpendicular axis to split the two parallel sides
-        mid_x = (group_segs[:, 0] + group_segs[:, 2]) / 2
-        mid_y = (group_segs[:, 1] + group_segs[:, 3]) / 2
-        perp = mean_angle + np.pi / 2
-        proj = mid_x * np.cos(perp) + mid_y * np.sin(perp)
-        median_proj = np.median(proj)
-
-        for side_mask in [proj <= median_proj, proj > median_proj]:
-            side = group_segs[side_mask]
-            if len(side) == 0:
-                return np.empty((0, 2), dtype=np.int32)
-            pts = np.column_stack([
-                np.concatenate([side[:, 0], side[:, 2]]),
-                np.concatenate([side[:, 1], side[:, 3]]),
-            ]).astype(np.float32)
-            vx, vy, x0, y0 = cv2.fitLine(pts, cv2.DIST_L2, 0, 0.01, 0.01)
-            vx, vy, x0, y0 = float(vx), float(vy), float(x0), float(y0)
-            # Line equation: -vy*x + vx*y + (vy*x0 - vx*y0) = 0
-            rep_lines.append((-vy, vx, vy * x0 - vx * y0))
-
-    if len(rep_lines) != 4:
-        return np.empty((0, 2), dtype=np.int32)
-
-    # Intersect each line from group 0 (indices 0,1) with each from group 1 (indices 2,3)
-    corners = []
-    for i in range(2):
-        for j in range(2, 4):
-            a1, b1, c1 = rep_lines[i]
-            a2, b2, c2 = rep_lines[j]
-            denom = a1 * b2 - a2 * b1
-            if abs(denom) < 1e-6:
-                continue
-            corners.append([
-                (b1 * c2 - b2 * c1) / denom,
-                (a2 * c1 - a1 * c2) / denom,
-            ])
-
-    if len(corners) != 4:
-        return np.empty((0, 2), dtype=np.int32)
-
-    return order_corners(np.array(corners, dtype=np.float32))
-
-
-def find_square_corners(image_path: str) -> np.ndarray:
-    """
-    Finds the outer corners of the most prominent square/rectangle-like object.
-
-    Returns corners as an (N, 2) array of (x, y) where N <= 4, or empty array if not found.
-    When exactly 4 corners are found they are ordered: top-left, top-right, bottom-right, bottom-left.
-
-    Stage 1 applies a convex hull before polygon approximation so that a finger covering
-    one corner (which creates a concavity) is smoothed over. If no valid candidate is found,
-    Stage 2 falls back to Hough line detection and extends the square's visible edges to
-    their intersections, recovering corners even when one is fully occluded.
-    """
-    image = cv2.imread(image_path)
-    if image is None:
-        raise FileNotFoundError(f"Could not read image: {image_path}")
-
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-
-    # Reduce noise but keep edges
-    blur = cv2.GaussianBlur(gray, (5, 5), 0)
-
-    # Edge detection
-    edges = cv2.Canny(blur, 50, 150)
-
-    # Close small gaps in the square outline
-    kernel = np.ones((5, 5), np.uint8)
-    edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=2)
-
-    contours, _ = cv2.findContours(
-        edges,
-        cv2.RETR_EXTERNAL,
-        cv2.CHAIN_APPROX_SIMPLE
-    )
-
-    candidates = []
-
-    for cnt in contours:
-        area = cv2.contourArea(cnt)
-        if area < 1000:
+    for i in range(n):
+        a = corners[i].astype(float)
+        b = corners[(i + 1) % n].astype(float)
+        edge = b - a
+        edge_len = np.linalg.norm(edge)
+        if edge_len < 1e-6:
+            fitted_lines.append(None)
             continue
 
-        # Stage 1: convex hull fills the concavity caused by an occluding finger
-        hull = cv2.convexHull(cnt)
-        peri = cv2.arcLength(hull, True)
+        edge_unit = edge / edge_len
+        normal = np.array([-edge_unit[1], edge_unit[0]])
+        rel = pts - a
+        normal_dist = np.abs(rel @ normal)
+        t = rel @ edge_unit
+        mask = (normal_dist < 15) & (t > -edge_len * 0.1) & (t < edge_len * 1.1)
+        edge_pts = pts[mask]
 
-        for eps_factor in [0.01, 0.015, 0.02, 0.03, 0.04]:
-            approx = cv2.approxPolyDP(hull, eps_factor * peri, True)
+        if len(edge_pts) >= 2:
+            line = cv2.fitLine(edge_pts, cv2.DIST_L2, 0, 0.01, 0.01).flatten()
+            fitted_lines.append(line.astype(float))
+        else:
+            fitted_lines.append(np.array([edge_unit[0], edge_unit[1], a[0], a[1]], dtype=float))
 
-            if len(approx) <= 4 and cv2.isContourConvex(approx):
-                corners = approx.reshape(-1, 2)
-                candidates.append((area, corners))
-                break
+    refined = []
+    for i in range(n):
+        l1 = fitted_lines[(i - 1) % n]
+        l2 = fitted_lines[i]
+        if l1 is None or l2 is None:
+            refined.append(corners[i].astype(float))
+            continue
+        vx1, vy1, x1, y1 = l1
+        vx2, vy2, x2, y2 = l2
+        denom = vx1 * vy2 - vy1 * vx2
+        if abs(denom) < 1e-10:
+            refined.append(corners[i].astype(float))
+        else:
+            t = ((x2 - x1) * vy2 - (y2 - y1) * vx2) / denom
+            refined.append(np.array([x1 + t * vx1, y1 + t * vy1]))
 
-    if candidates:
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        corners = candidates[0][1]
-        if len(corners) == 4:
-            return order_corners(corners)
-        return corners.astype(np.int32)
+    return np.array(refined)
 
-    # Stage 2: extend visible edge segments to their intersections
-    return _corners_from_hough(edges)
+
+def find_paper_corners(image_path: str) -> np.ndarray | None:
+    """
+    Detect 3 or 4 corners of a white/light paper on various backgrounds.
+
+    Uses Canny edge detection to find the largest quadrilateral contour,
+    then refines corners by fitting lines through each edge and intersecting them.
+    Returns an (N, 2) array of (x, y) corner coordinates, or None if not found.
+    """
+    img = cv2.imread(image_path)
+    h, w = img.shape[:2]
+
+    scale = min(1.0, 1000 / max(h, w))
+    small = cv2.resize(img, (int(w * scale), int(h * scale)))
+
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    edges = cv2.Canny(blurred, 50, 150)
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    edges = cv2.dilate(edges, kernel, iterations=2)
+
+    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+
+    min_area = small.shape[0] * small.shape[1] * 0.1
+    contours = sorted(contours, key=cv2.contourArea, reverse=True)
+
+    for contour in contours[:5]:
+        if cv2.contourArea(contour) < min_area:
+            break
+        perimeter = cv2.arcLength(contour, True)
+        approx = cv2.approxPolyDP(contour, 0.02 * perimeter, True)
+        if len(approx) in (3, 4):
+            corners = approx.reshape(-1, 2).astype(float)
+            refined = _refine_corners_by_line_fit(contour, corners)
+            return (refined / scale).astype(int)
+
+    # Fallback: extreme hull points, no line refinement possible
+    for contour in contours[:3]:
+        if cv2.contourArea(contour) < min_area:
+            continue
+        hull = cv2.convexHull(contour).reshape(-1, 2)
+        corners = [
+            hull[np.argmin(hull[:, 0] + hull[:, 1])],
+            hull[np.argmin(-hull[:, 0] + hull[:, 1])],
+            hull[np.argmax(hull[:, 0] + hull[:, 1])],
+            hull[np.argmax(-hull[:, 0] + hull[:, 1])],
+        ]
+        return (np.array(corners) / scale).astype(int)
+
+    return None
 
