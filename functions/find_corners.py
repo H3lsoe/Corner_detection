@@ -72,32 +72,84 @@ def _refine_corners_by_line_fit(contour: np.ndarray, corners: np.ndarray) -> np.
     return np.array(refined)
 
 
+def _intersect_hough_lines(rho1: float, theta1: float, rho2: float, theta2: float) -> np.ndarray | None:
+    ct1, st1 = np.cos(theta1), np.sin(theta1)
+    ct2, st2 = np.cos(theta2), np.sin(theta2)
+    denom = ct1 * st2 - st1 * ct2
+    if abs(denom) < 1e-10:
+        return None
+    x = (rho1 * st2 - rho2 * st1) / denom
+    y = (rho2 * ct1 - rho1 * ct2) / denom
+    return np.array([x, y])
+
+
 def find_paper_corners(image_path: str) -> np.ndarray | None:
     """
-    Detect 3 or 4 corners of a white/light paper on various backgrounds.
+    Detect 4 corners of a white/light paper on various backgrounds.
 
-    Uses Canny edge detection to find the largest quadrilateral contour,
-    then refines corners by fitting lines through each edge and intersecting them.
-    Returns an (N, 2) array of (x, y) corner coordinates, or None if not found.
+    Otsu thresholding segments the bright paper from the background, giving a
+    clean mask free of internal texture (target rings, bullet holes, etc.).
+    Hough lines on that mask boundary find the 4 paper edges and intersect them —
+    so corners are computed even when physically obscured (e.g. a finger).
+    Falls back to contour + per-edge line fitting if Hough cannot resolve 4 lines.
+
+    Returns a (4, 2) array of (x, y) corner coordinates, or None if not found.
     """
     img = cv2.imread(image_path)
     h, w = img.shape[:2]
-
     scale = min(1.0, 1000 / max(h, w))
     small = cv2.resize(img, (int(w * scale), int(h * scale)))
+    sh, sw = small.shape[:2]
 
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-    edges = cv2.Canny(blurred, 50, 150)
 
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-    edges = cv2.dilate(edges, kernel, iterations=2)
+    # Otsu: automatically find brightness threshold separating paper from background
+    _, mask = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
 
-    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    # Canny on the binary mask gives only the paper outline, no internal texture
+    boundary = cv2.Canny(mask, 50, 150)
+
+    # --- Primary: Hough lines on the clean paper boundary ---
+    lines = cv2.HoughLines(boundary, 1, np.pi / 180, threshold=80)
+    if lines is not None and len(lines) >= 4:
+        rhos = lines[:, 0, 0]
+        thetas = lines[:, 0, 1]
+
+        # Split into 2 orientation groups at the largest angular gap
+        idx = np.argsort(thetas)
+        split = int(np.argmax(np.diff(thetas[idx]))) + 1
+        g1, g2 = idx[:split], idx[split:]
+
+        angle_diff = abs(np.median(thetas[g2]) - np.median(thetas[g1])) * 180 / np.pi
+        if len(g1) >= 2 and len(g2) >= 2 and 45 < angle_diff < 135:
+            def extreme_pair(group):
+                r, t = rhos[group], thetas[group]
+                return (r[np.argmin(r)], t[np.argmin(r)]), (r[np.argmax(r)], t[np.argmax(r)])
+
+            corners = [
+                _intersect_hough_lines(*l1, *l2)
+                for l1 in extreme_pair(g1)
+                for l2 in extreme_pair(g2)
+            ]
+            corners = [c for c in corners if c is not None]
+
+            if len(corners) == 4:
+                corners = np.array(corners)
+                margin = max(sh, sw) * 0.3
+                if (np.all(corners[:, 0] > -margin) and np.all(corners[:, 0] < sw + margin)
+                        and np.all(corners[:, 1] > -margin) and np.all(corners[:, 1] < sh + margin)):
+                    return (corners / scale).astype(int)
+
+    # --- Fallback: contour from Otsu mask + per-edge line fitting ---
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         return None
 
-    min_area = small.shape[0] * small.shape[1] * 0.1
+    min_area = sh * sw * 0.1
     contours = sorted(contours, key=cv2.contourArea, reverse=True)
 
     for contour in contours[:5]:
@@ -106,11 +158,9 @@ def find_paper_corners(image_path: str) -> np.ndarray | None:
         perimeter = cv2.arcLength(contour, True)
         approx = cv2.approxPolyDP(contour, 0.02 * perimeter, True)
         if len(approx) in (3, 4):
-            corners = approx.reshape(-1, 2).astype(float)
-            refined = _refine_corners_by_line_fit(contour, corners)
+            refined = _refine_corners_by_line_fit(contour, approx.reshape(-1, 2).astype(float))
             return (refined / scale).astype(int)
 
-    # Fallback: extreme hull points, no line refinement possible
     for contour in contours[:3]:
         if cv2.contourArea(contour) < min_area:
             continue
